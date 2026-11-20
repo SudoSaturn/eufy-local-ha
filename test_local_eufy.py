@@ -16,7 +16,7 @@ from Crypto.Util.Padding import pad
 
 CHAR_WRITE = "8c850002-0302-41c5-b46e-cf057c562025"
 CHAR_NOTIFY = "8c850003-0302-41c5-b46e-cf057c562025"
-LOCAL_NAME_PREFIXES = ("T8L02", "T8L10")
+LOCAL_NAME_PREFIXES = ("T8L02", "T8L10", "T8L00")
 STATUS_QUERY = bytes.fromhex("a302ffff")
 SERIAL_REGEX = re.compile(rb"(T8L[0-9A-Z]{13})")
 
@@ -261,7 +261,7 @@ class StandaloneEufyTester:
 
 
 async def main() -> None:
-    print("[*] Scanning for T8L02 / T8L10 BLE devices (5 seconds)...")
+    print("[*] Scanning for T8L00 / T8L02 / T8L10 BLE devices (5 seconds)...")
     discovered = await BleakScanner.discover(timeout=5.0, return_adv=True)
     target_device = None
     detected_serial = None
@@ -279,7 +279,7 @@ async def main() -> None:
             break
 
     if not target_device:
-        print("[-] No T8L02/T8L10 light found in BLE range.")
+        print("[-] No T8L00/T8L02/T8L10 light found in BLE range.")
         return
 
     print("\nSelect test mode:")

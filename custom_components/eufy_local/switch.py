@@ -16,7 +16,7 @@ from .const import CONF_SERIAL_NUMBER, DOMAIN
 # Models whose controller plays the rainbow sweep (matched on the serial-number
 # prefix). The E10 spotlights (T8L20) accept and report the setting too, but it
 # changes nothing there and the eufy app doesn't offer it.
-POWER_EFFECT_SERIAL_PREFIXES = ("T8L02",)
+POWER_EFFECT_SERIAL_PREFIXES = ("T8L02", "T8L00")
 
 
 async def async_setup_entry(

@@ -30,7 +30,7 @@ _LOGGER = logging.getLogger(__name__)
 # Models with dedicated warm/cool white LEDs, driven as RGBWW (matched on the
 # serial-number prefix). Everything else keeps the original RGB mode and the
 # gamma/white-balance correction in EufyBLEController.
-RGBWW_SERIAL_PREFIXES = ("T8L02", "T8L20")
+RGBWW_SERIAL_PREFIXES = ("T8L02", "T8L20", "T8L00")
 
 # The eufy app's own named presets, captured off a real E22 over its cloud link
 # and replayed verbatim over Bluetooth. Each value is {opcode, tail}: the opcode

@@ -15,6 +15,10 @@
       "connectable": true
     },
     {
+      "local_name": "T8L00_*",
+      "connectable": true
+    },
+    {
       "local_name": "T8L10_*",
       "connectable": true
     },
