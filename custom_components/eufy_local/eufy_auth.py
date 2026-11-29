@@ -1,22 +1,18 @@
 from __future__ import annotations
 
-import base64
-import time
+import logging
 import uuid
 from typing import Any
 
 import aiohttp
-from Crypto.Cipher import AES
-from Crypto.PublicKey import ECC
-from Crypto.Protocol.DH import key_agreement
-from Crypto.Util.Padding import pad
 
 from .const import SERIAL_REGEX
 
-SERVER_PUBLIC_KEY_HEX = (
-    "04c5c00c4f8d1197cc7c3167c52bf7acb054d722f0ef08dcd7e0883236e0d72a"
-    "3868d9750cb47fa4619248f3d83f0f662671dadc6e2d31c2f41db0161651c7c076"
-)
+_LOGGER = logging.getLogger(__name__)
+
+EUFYLIFE_API_URL = "https://api.eufylife.com"
+CLIENT_ID = "eufy-app"
+CLIENT_SECRET = "8FHf22gaTKu7MZXqz5zytw"
 
 
 class EufyAuthError(Exception):
@@ -25,114 +21,134 @@ class EufyAuthError(Exception):
 
 class EufyPassportAuth:
 
-    def __init__(self, session: aiohttp.ClientSession, country: str = "US") -> None:
-        self._session = session
-        self._country = country.strip().upper()
-        self._base_url = "https://security-app.eufylife.com"
-        self._client_key = ECC.generate(curve="P-256")
-        self._shared_secret = self._compute_shared_secret()
+    def __init__(
+            self,
+            session: aiohttp.ClientSession,
+            country: str = "US",
+            timezone: str = "UTC",
+        ) -> None:
+            self._session = session
+            self._country = country.strip().upper() or "US"
+            self._timezone = timezone or "UTC"
+            self._openudid = uuid.uuid4().hex + uuid.uuid4().hex[:8]
 
-    def _compute_shared_secret(self) -> bytes:
-        server_pub = ECC.import_key(bytes.fromhex(SERVER_PUBLIC_KEY_HEX), curve_name="P-256")
-        return key_agreement(
-            static_priv=self._client_key,
-            static_pub=server_pub,
-            kdf=lambda x: x,
-        )
-
-    def _client_public_key_hex(self) -> str:
-        return self._client_key.public_key().export_key(format="raw").hex()
-
-    def _encrypt_password(self, password: str) -> str:
-        key = self._shared_secret[:32]
-        iv = self._shared_secret[:16]
-        cipher = AES.new(key, AES.MODE_CBC, iv=iv)
-        ct = cipher.encrypt(pad(password.encode("utf-8"), AES.block_size))
-        return base64.b64encode(ct).decode("ascii")
-
-    async def _resolve_domain(self) -> None:
-        url = f"https://extend.eufylife.com/domain/{self._country}"
-        try:
-            async with self._session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    domain = data.get("data", {}).get("domain")
-                    if domain:
-                        self._base_url = f"https://{domain}"
-        except Exception:
-            pass
-
-    async def async_get_device_serials(self, auth_token: str) -> list[str]:
-        serials: list[str] = []
-        if not auth_token:
-            return serials
+    def _build_headers(self, access_token: str | None = None) -> dict[str, str]:
         headers = {
-            "App-Name": "eufy_mega",
-            "Os-Type": "android",
-            "Country": self._country,
-            "Language": "en",
-            "Openudid": uuid.uuid4().hex[:16],
-            "X-Auth-Token": auth_token,
+            "category": "Health",
+            "Accept": "*/*",
+            "http_user_agent": "EufyLife-iOS-3.3.12",
+            "x-anker-selected-country-code": self._country,
+            "openudid": self._openudid,
+            "Accept-Language": "en-US,en;q=0.9",
+            "Content-Type": "application/json",
+            "language": "en",
+            "User-Agent": "EufyLife-iOS-3.3.12",
+            "timezone": self._timezone,
+            "ab_code": self._country,
+            "country": self._country,
         }
-        for endpoint in ("/v1/app/get_devs_list", "/v2/house/device_list"):
-            try:
-                async with self._session.post(
-                    f"{self._base_url}{endpoint}",
-                    json={},
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=10),
-                ) as d_resp:
-                    raw_text = await d_resp.read()
-                    for match in SERIAL_REGEX.finditer(raw_text):
-                        sn = match.group(1).decode("ascii")
-                        if sn not in serials:
-                            serials.append(sn)
-            except Exception:
-                pass
+        if access_token:
+            headers["token"] = access_token
+            headers["Authorization"] = f"Bearer {access_token}"
+        return headers
+
+    def _extract_serials(self, raw_bytes: bytes) -> list[str]:
+        serials: list[str] = []
+        for match in SERIAL_REGEX.finditer(raw_bytes):
+            sn = match.group(1).decode("ascii")
+            if sn not in serials:
+                serials.append(sn)
+        return serials
+
+    async def async_get_device_serials(
+        self,
+        access_token: str,
+        request_host: str = "https://appliances-api-eu.eufylife.com",
+    ) -> list[str]:
+        serials: list[str] = []
+        if not access_token:
+            return serials
+
+        headers = self._build_headers(access_token)
+        hosts = [EUFYLIFE_API_URL]
+        if request_host and request_host not in hosts:
+            hosts.append(request_host.rstrip("/"))
+
+        for host in hosts:
+            for endpoint in ("/v1/device/list", "/v1/app/get_devs_list"):
+                try:
+                    async with self._session.get(
+                        f"{host}{endpoint}",
+                        headers=headers,
+                        timeout=aiohttp.ClientTimeout(total=10),
+                    ) as d_resp:
+                        raw_bytes = await d_resp.read()
+                        for sn in self._extract_serials(raw_bytes):
+                            if sn not in serials:
+                                serials.append(sn)
+                except Exception as err:
+                    _LOGGER.debug(
+                        "Failed fetching device serials from %s%s: %s",
+                        host,
+                        endpoint,
+                        err,
+                    )
         return serials
 
     async def async_login(
         self,
         email: str,
         password: str,
-        verify_code: str | None = None,
-        captcha_id: str | None = None,
-        captcha_answer: str | None = None,
     ) -> dict[str, Any]:
-        await self._resolve_domain()
-
-        payload: dict[str, Any] = {
-            "ab": self._country,
-            "client_secret_info": {"public_key": self._client_public_key_hex()},
-            "enc": 0,
+        payload = {
             "email": email,
-            "password": self._encrypt_password(password),
-            "time_zone": -time.timezone * 1000,
-            "transaction": f"{int(time.time() * 1000)}",
+            "password": password,
+            "client_id": CLIENT_ID,
+            "client_secret": CLIENT_SECRET,
         }
-        if verify_code:
-            payload["verify_code"] = verify_code.strip()
-        if captcha_id and captcha_answer:
-            payload["captcha_id"] = captcha_id
-            payload["answer"] = captcha_answer.strip()
-
-        headers = {
-            "App-Name": "eufy_mega",
-            "Os-Type": "android",
-            "Country": self._country,
-            "Language": "en",
-            "Openudid": uuid.uuid4().hex[:16],
-        }
+        headers = self._build_headers()
 
         async with self._session.post(
-            f"{self._base_url}/v2/passport/login_sec",
+            f"{EUFYLIFE_API_URL}/v1/user/v2/email/login",
             json=payload,
             headers=headers,
             timeout=aiohttp.ClientTimeout(total=15),
         ) as resp:
-            data = await resp.json()
-            if data.get("code") == 0:
-                auth_token = data.get("data", {}).get("auth_token", "")
-                if auth_token:
-                    data["data"]["serials"] = await self.async_get_device_serials(auth_token)
-            return data
+            raw_bytes = await resp.read()
+            data = await resp.json(content_type=None)
+
+            res_code = data.get("res_code")
+            if res_code == 1:
+                user_id = data.get("user_id") or data.get("user_info", {}).get("id", "")
+                access_token = data.get("access_token", "")
+                request_host = data.get("user_info", {}).get(
+                    "request_host", "https://appliances-api-eu.eufylife.com"
+                )
+
+                # Extract any serial numbers already present in the login response
+                serials = self._extract_serials(raw_bytes)
+
+                # If none in login response, try querying device endpoints
+                if not serials and access_token:
+                    serials = await self.async_get_device_serials(
+                        access_token, request_host
+                    )
+
+                return {
+                    "code": 0,
+                    "data": {
+                        "user_id": user_id,
+                        "access_token": access_token,
+                        "serials": serials,
+                    },
+                }
+
+            _LOGGER.warning(
+                "EufyLife login failed: res_code=%s message=%s",
+                res_code,
+                data.get("message"),
+            )
+            return {
+                "code": res_code or -1,
+                "msg": data.get("message", "Login failed"),
+            }

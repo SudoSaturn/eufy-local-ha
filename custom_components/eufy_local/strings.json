@@ -37,6 +37,13 @@
           "verify_code": "Verification Code"
         }
       },
+      "captcha": {
+        "title": "CAPTCHA",
+        "description": "Please enter the characters shown in the image below:\n\n{captcha_img}",
+        "data": {
+          "captcha_answer": "CAPTCHA Code"
+        }
+      },
       "manual": {
         "title": "Manual Configuration",
         "description": "Enter your light's Bluetooth MAC address, 16-character serial number, and Eufy User ID manually.",

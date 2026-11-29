@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import voluptuous as vol
@@ -35,6 +36,8 @@ from .const import (
     generate_local_user_id,
 )
 from .eufy_auth import EufyPassportAuth
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _validate(user_input: dict[str, Any], require_serial: bool = True) -> dict[str, str]:
@@ -122,7 +125,9 @@ class EufyLocalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
                 user_id = generate_local_user_id()
 
-                controller = EufyBLEController(self.hass, address, serial or None, user_id)
+                controller = EufyBLEController(
+                    self.hass, address, serial or None, user_id
+                )
                 try:
                     await controller.async_ensure_connected()
                     if not serial and controller.serial_number:
@@ -134,16 +139,7 @@ class EufyLocalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     if not serial or len(serial) != 16:
                         errors[CONF_SERIAL_NUMBER] = "invalid_serial"
                     else:
-                        await self.async_set_unique_id(address, raise_on_progress=False)
-                        self._abort_if_unique_id_configured()
-                        return self.async_create_entry(
-                            title=self._discovered_name or DEFAULT_DEVICE_NAME,
-                            data={
-                                CONF_ADDRESS: address,
-                                CONF_SERIAL_NUMBER: serial,
-                                CONF_USER_ID: user_id,
-                            },
-                        )
+                        return await self._async_finish_entry(address, serial, user_id)
 
         schema = vol.Schema(
             {
@@ -167,19 +163,26 @@ class EufyLocalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors = _validate(user_input, require_serial=False)
             if not errors:
                 self._pending_address = user_input[CONF_ADDRESS].strip()
-                self._pending_serial = user_input.get(CONF_SERIAL_NUMBER, "").strip().upper()
+                self._pending_serial = (
+                    user_input.get(CONF_SERIAL_NUMBER, "").strip().upper()
+                )
                 if not self._pending_serial:
                     self._pending_serial = (
-                        self._get_serial_from_advertisement(self._pending_address) or ""
+                        self._get_serial_from_advertisement(self._pending_address)
+                        or ""
                     )
                 self._email = user_input["email"].strip()
                 self._password = user_input["password"]
 
                 session = async_get_clientsession(self.hass)
-                self._auth = EufyPassportAuth(session, user_input["country"])
+                tz = self.hass.config.time_zone or "UTC"
+                self._auth = EufyPassportAuth(
+                    session, user_input["country"], timezone=tz
+                )
                 try:
                     res = await self._auth.async_login(self._email, self._password)
-                except Exception:
+                except Exception as err:
+                    _LOGGER.exception("Eufy cloud login request failed: %s", err)
                     errors["base"] = "cannot_connect"
                 else:
                     code = res.get("code")
@@ -188,17 +191,30 @@ class EufyLocalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         cloud_serials = res.get("data", {}).get("serials", [])
                         if not self._pending_serial and cloud_serials:
                             self._pending_serial = cloud_serials[0]
+
+                        # If serial still wasn't in cloud or BLE advertisement, query device over BLE
+                        if not self._pending_serial:
+                            controller = EufyBLEController(
+                                self.hass, self._pending_address, None, user_id
+                            )
+                            try:
+                                await controller.async_ensure_connected()
+                                if controller.serial_number:
+                                    self._pending_serial = controller.serial_number
+                                await controller.async_disconnect()
+                            except EufyBLEError:
+                                pass
+
                         if not self._pending_serial or len(self._pending_serial) != 16:
                             errors[CONF_SERIAL_NUMBER] = "invalid_serial"
                         else:
                             return await self._async_finish_entry(
                                 self._pending_address, self._pending_serial, user_id
                             )
-                    elif code == 26052:
-                        return await self.async_step_2fa()
                     else:
                         errors["base"] = "invalid_auth"
 
+        default_country = self.hass.config.country or "US"
         schema = vol.Schema(
             {
                 vol.Required(
@@ -209,44 +225,11 @@ class EufyLocalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 ): str,
                 vol.Required("email"): str,
                 vol.Required("password"): str,
-                vol.Optional("country", default="US"): str,
+                vol.Optional("country", default=default_country): str,
             }
         )
         return self.async_show_form(
             step_id="cloud_login", data_schema=schema, errors=errors
-        )
-
-    async def async_step_2fa(
-        self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
-        errors: dict[str, str] = {}
-        if user_input is not None and self._auth is not None:
-            try:
-                res = await self._auth.async_login(
-                    self._email,
-                    self._password,
-                    verify_code=user_input["verify_code"],
-                )
-            except Exception:
-                errors["base"] = "cannot_connect"
-            else:
-                if res.get("code") == 0:
-                    user_id = res["data"]["user_id"]
-                    cloud_serials = res.get("data", {}).get("serials", [])
-                    if not self._pending_serial and cloud_serials:
-                        self._pending_serial = cloud_serials[0]
-                    if not self._pending_serial or len(self._pending_serial) != 16:
-                        errors[CONF_SERIAL_NUMBER] = "invalid_serial"
-                    else:
-                        return await self._async_finish_entry(
-                            self._pending_address, self._pending_serial, user_id
-                        )
-                else:
-                    errors["base"] = "invalid_auth"
-
-        schema = vol.Schema({vol.Required("verify_code"): str})
-        return self.async_show_form(
-            step_id="2fa", data_schema=schema, errors=errors
         )
 
     async def async_step_manual(
@@ -295,5 +278,50 @@ class EufyLocalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     @callback
     def async_get_options_flow(
         config_entry: config_entries.ConfigEntry,
-    ) -> "EufyLocalOptionsFlow":
+    ) -> EufyLocalOptionsFlow:
         return EufyLocalOptionsFlow(config_entry)
+
+
+class EufyLocalOptionsFlow(config_entries.OptionsFlow):
+
+    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
+        self._config_entry = config_entry
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        if user_input is not None:
+            return self.async_create_entry(title="", data=user_input)
+
+        options = self._config_entry.options
+        schema = vol.Schema(
+            {
+                vol.Optional(
+                    CONF_GAMMA,
+                    default=options.get(CONF_GAMMA, DEFAULT_GAMMA),
+                ): vol.All(vol.Coerce(float), vol.Range(min=0.1, max=5.0)),
+                vol.Optional(
+                    CONF_SATURATION,
+                    default=options.get(CONF_SATURATION, DEFAULT_SATURATION),
+                ): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=3.0)),
+                vol.Optional(
+                    CONF_WHITE_BALANCE_G,
+                    default=options.get(
+                        CONF_WHITE_BALANCE_G, DEFAULT_WHITE_BALANCE_G
+                    ),
+                ): vol.All(vol.Coerce(float), vol.Range(min=0.1, max=2.0)),
+                vol.Optional(
+                    CONF_WHITE_BALANCE_B,
+                    default=options.get(
+                        CONF_WHITE_BALANCE_B, DEFAULT_WHITE_BALANCE_B
+                    ),
+                ): vol.All(vol.Coerce(float), vol.Range(min=0.1, max=2.0)),
+                vol.Optional(
+                    CONF_ACHROMATIC_RATIO,
+                    default=options.get(
+                        CONF_ACHROMATIC_RATIO, DEFAULT_ACHROMATIC_RATIO
+                    ),
+                ): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=1.0)),
+            }
+        )
+        return self.async_show_form(step_id="init", data_schema=schema)
